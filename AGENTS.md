@@ -5,7 +5,7 @@ YouTube channel producing animated cat podcast episodes. Simba and Meow characte
 
 ## Tech Stack
 - Python 3.11+
-- edge-tts >= 7.2.0 (voice generation with SSML pauses)
+- edge-tts >= 7.2.0 (voice generation (plain text; pauses via split + silence join))
 - Groq API (llama-3.1-70b-versatile for script generation)
 - moviepy (video assembly)
 - Pollinations.ai (background images)
@@ -58,3 +58,24 @@ automation/client_secret.json
 automation/__pycache__/
 output/
 automation/downloaded_images/
+
+## Pipeline Update (2026-12-18)
+
+All items below are pushed to master and verified (episode E2E 24/24 checks, shorts smoke all-pass).
+
+### generate_episode.py
+- `sanitize_spoken_text()` strips URLs/emails before TTS AND subtitles - nothing URL-like is spoken or shown on screen.
+- Pauses: written pauses (..., --) become real silence; inter-line gap `GAP_SECONDS = 0.22`; exact segment times recorded in `timeline.json` (read first by `get_segment_times`).
+- Multi-camera: `plan_shots()` picks wide vs closeup per line; sources live in `automation/camera_images/` (cam_wide_*, cam_closeup_simba_*, cam_closeup_meow_*); bottom 8% crop removes image-watermarks.
+- Subtitles burned in `create_video` via `add_subtitles(video_with_subs ...)` BEFORE intro/outro concat (SRT cue times are audio-based; intro +4s is prepended after).
+- Encode: 1080p libx264 `-preset medium -crf 19`.
+
+### generate_short.py
+- Plain-text edge-tts (no SSML), sanitized spoken text, watermark crop `iw:ih*0.92`, it-based zoompan push-in, `-preset medium -crf 19` (was ultrafast/crf28).
+
+### Quick checks before pushing
+- `py -m py_compile automation/generate_episode.py automation/generate_short.py`
+- Dev-machine E2E helpers (not in repo): full episode pipeline + shorts smoke test - both all-pass as of 2026-12-18.
+
+### Camera images
+`automation/camera_images/` holds the 6 static camera sources (4 wide + Simba/Meow closeups) used by the multi-camera renderer. Keep filenames stable - plan_shots matches on cam_wide_* / cam_closeup_* prefixes.
