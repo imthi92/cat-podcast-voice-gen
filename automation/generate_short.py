@@ -18,8 +18,9 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 from generate_episode import (
-    VOICES, _build_ssml, FFMPEG_EXE, FFPROBE_EXE,
-    get_audio_duration, _get_background_fallback, IMAGES_DIR
+    VOICES, FFMPEG_EXE, FFPROBE_EXE,
+    get_audio_duration, _get_background_fallback, IMAGES_DIR,
+    sanitize_spoken_text,
 )
 
 OUTPUT_DIR = os.path.join(SCRIPT_DIR, "output")
@@ -85,8 +86,8 @@ SHORT_TOPICS = [
     },
 ]
 
-def generate_voiceover短线(lines, output_dir):
-    """Generate voiceover for short using Edge TTS."""
+def generate_voiceover(lines, output_dir):
+    """Generate voiceover for short using Edge TTS (plain text, no SSML)."""
     os.makedirs(output_dir, exist_ok=True)
     audio_files = []
 
@@ -94,18 +95,19 @@ def generate_voiceover短线(lines, output_dir):
         voice = VOICES.get(speaker, "en-US-JennyNeural")
         audio_path = os.path.join(output_dir, f"line_{i:02d}.mp3")
 
-        ssml = _build_ssml(speaker, text, rate="-5%")
+        # Never let URLs/emails reach the TTS (it would speak "http: slash slash").
+        spoken = sanitize_spoken_text(text) or "Okay so,"
 
         async def _gen():
             import edge_tts
-            communicate = edge_tts.Communicate(text=text, voice=voice, rate="-5%")
+            communicate = edge_tts.Communicate(text=spoken, voice=voice, rate="-5%")
             await communicate.save(audio_path)
 
         try:
             asyncio.run(_gen())
             if os.path.exists(audio_path) and os.path.getsize(audio_path) > 100:
-                audio_files.append({"path": audio_path, "speaker": speaker, "text": text})
-                print(f"  [OK] {speaker}: {len(text)} chars")
+                audio_files.append({"path": audio_path, "speaker": speaker, "text": spoken})
+                print(f"  [OK] {speaker}: {len(spoken)} chars")
             else:
                 print(f"  [WARN] Empty audio for line {i}")
         except Exception as e:
@@ -145,14 +147,20 @@ def create_shorts_video(audio_files, output_dir, title="short"):
         print("  [ERROR] Audio concat failed")
         return None
 
+    # Create vertical video: crop pollinations watermark (bottom 8%),
+    # cover-fit to 1080x1920, slow push-in, quality encode.
     duration = get_audio_duration(concat_audio)
-
-    # Create vertical video
+    rate = 0.06 / max(1.0, duration)
     video_path = os.path.join(output_dir, f"{title}.mp4")
-    vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
+    vf = (
+        "crop=iw:ih*0.92:0:0,"
+        "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+        f"zoompan=z='min(1+{rate:.5f}*it,1.06)':x='iw/2-(iw/zoom/2)':"
+        "y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30"
+    )
     cmd = [
-        FFMPEG_EXE, '-y', '-loop', '1', '-i', bg, '-i', concat_audio,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
+        FFMPEG_EXE, '-y', '-loop', '1', '-r', '30', '-i', bg, '-i', concat_audio,
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '19',
         '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-pix_fmt', 'yuv420p',
         '-vf', vf, '-shortest', video_path
     ]
@@ -238,7 +246,7 @@ def generate_short():
     os.makedirs(short_dir, exist_ok=True)
 
     print("\n[1/3] Generating voiceover...")
-    audio_files = generate_voiceover短线(topic["lines"], audio_dir)
+    audio_files = generate_voiceover(topic["lines"], audio_dir)
     if not audio_files:
         print("  [ERROR] No audio generated")
         return None
