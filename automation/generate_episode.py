@@ -171,6 +171,61 @@ def _font_arg():
     return ":fontfile=arial.ttf" if FONTFILE else ""
 
 # ============================================================
+# TEXT SANITIZING + PAUSES (spoken text must never contain URLs)
+# ============================================================
+
+_EMAIL_RE = re.compile(r'\b[\w.+-]+@[\w-]+\.[\w.-]+\b')
+_URL_RE = re.compile(r'(?:https?://|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+(?:/\S*)?', re.I)
+
+def sanitize_spoken_text(text):
+    """Strip URLs/emails so TTS never speaks 'http: slash slash'."""
+    t = _EMAIL_RE.sub(' ', text)
+    t = _URL_RE.sub(' ', t)
+    t = re.sub(r'\s{2,}', ' ', t)
+    return t.strip()
+
+# Written pauses become real silence between TTS chunks.
+_PAUSE_SPLIT_RE = re.compile(r'(\.\.\.|--)')
+
+def _pause_seconds(sep):
+    return 0.5 if sep == "..." else 0.25
+
+# Inter-line gap baked into the final audio concat (seconds).
+GAP_SECONDS = 0.22
+
+def _silence_file(output_dir, seconds):
+    """Silent mp3 matching edge-tts output (24000 Hz mono)."""
+    key = f"sil_{int(round(seconds * 1000))}.mp3"
+    path = os.path.join(output_dir, key)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    cmd = [
+        FFMPEG_EXE, '-y', '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono',
+        '-t', str(seconds), '-c:a', 'libmp3lame', '-b:a', '48k', path
+    ]
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=30)
+    except Exception:
+        pass
+    return path if os.path.exists(path) and os.path.getsize(path) > 0 else None
+
+def _write_timeline(output_dir, segment_files, gap):
+    """Record exact start/end of every line in the final audio."""
+    starts = []
+    cursor = 0.0
+    for i, seg in enumerate(segment_files):
+        d = get_audio_duration(seg)
+        starts.append([round(cursor, 3), round(cursor + d, 3)])
+        cursor += d
+        if i < len(segment_files) - 1:
+            cursor += gap
+    try:
+        with open(os.path.join(output_dir, "timeline.json"), 'w') as f:
+            json.dump({"gap": gap, "starts": starts}, f)
+    except Exception:
+        pass
+
+# ============================================================
 # RETRY HELPER
 # ============================================================
 
@@ -886,29 +941,101 @@ def naturalize_text(text, line_index, total_lines):
     return opener + t + tail
 
 def _tts_edge(segments_dir, lines):
+    """Plain-text edge-tts with native rate/pitch + real pause silences.
+
+    edge-tts does not accept SSML, so '...' / '--' pauses are made by
+    synthesizing each chunk and joining with ffmpeg silence in the same
+    format as edge output (24000 Hz mono mp3).
+    """
     import edge_tts
     segment_files = []
-    async def gen_segment(i, speaker, text, seg_path):
-        voice = VOICES[speaker]
-        spoken = naturalize_text(text, i, len(lines))
+    _sem = asyncio.Semaphore(6)
+
+    def _rate_for(speaker, text):
         rate = "+8%"
-        if text.startswith("..."): rate = "-2%"
-        elif "!" in text and len(text) < 20: rate = "+15%"
-        elif speaker == "Simba" or speaker == "Speaker 1": rate = "+10%"
-        elif speaker == "Meow" or speaker == "Speaker 2": rate = "+6%"
-        elif speaker == "Imti": rate = "+8%"
-        elif speaker == "Zulfi": rate = "+2%"
-        # Add natural randomness to rate so every line doesn't sound identical
-        rate_num = int(rate.replace("%", "").replace("+", ""))
-        rate_num += random.randint(-2, 3)
-        rate = f"+{rate_num}%"
-        if NATURAL_MODE:
-            # SSML already embeds voice + rate + pitch + pauses
-            ssml = _build_ssml(speaker, spoken, rate)
-            c = edge_tts.Communicate(ssml)
-        else:
-            c = edge_tts.Communicate(spoken, voice, rate=rate)
-        await c.save(seg_path)
+        if text.startswith("..."):
+            rate = "-2%"
+        elif "!" in text and len(text) < 20:
+            rate = "+15%"
+        elif speaker in ("Simba", "Speaker 1"):
+            rate = "+10%"
+        elif speaker in ("Meow", "Speaker 2"):
+            rate = "+6%"
+        elif speaker == "Imti":
+            rate = "+8%"
+        elif speaker == "Zulfi":
+            rate = "+2%"
+        # Natural randomness so every line doesn't sound identical
+        rate_num = int(rate.replace("%", "").replace("+", "")) + random.randint(-2, 3)
+        return f"{'+' if rate_num >= 0 else ''}{rate_num}%"
+
+    def _pitch_for(speaker):
+        # edge-tts wants e.g. "+8Hz"; _NATURAL_PITCH holds "+8%" style values.
+        pct = _NATURAL_PITCH.get(speaker, "0%")
+        try:
+            num = int(pct.replace("%", ""))
+        except ValueError:
+            num = 0
+        return f"{'+' if num >= 0 else ''}{num}Hz"
+
+    async def gen_segment(i, speaker, text, seg_path):
+        async with _sem:
+            voice = VOICES.get(speaker, "en-US-JennyNeural")
+            spoken = sanitize_spoken_text(naturalize_text(text, i, len(lines))) or "Okay so,"
+            rate = _rate_for(speaker, text)
+            pitch = _pitch_for(speaker) if NATURAL_MODE else None
+
+            # Split into chunks + pause markers, drop empties, merge pauses.
+            parts = _PAUSE_SPLIT_RE.split(spoken)
+            items = []
+            for ci, part in enumerate(parts):
+                if ci % 2 == 0:
+                    if part.strip():
+                        items.append(("chunk", part.strip()))
+                else:
+                    items.append(("sil", _pause_seconds(part)))
+            while items and items[0][0] == "sil":
+                items.pop(0)
+            while items and items[-1][0] == "sil":
+                items.pop()
+            merged = []
+            for kind, val in items:
+                if kind == "sil" and merged and merged[-1][0] == "sil":
+                    merged[-1] = ("sil", max(merged[-1][1], val))
+                else:
+                    merged.append((kind, val))
+            if not merged:
+                raise Exception("empty spoken text")
+
+            files = []
+            for kind, val in merged:
+                if kind == "chunk":
+                    cp = os.path.join(segments_dir, f"chunk_{i:04d}_{len(files):02d}.mp3")
+                    kwargs = {"rate": rate}
+                    if pitch:
+                        kwargs["pitch"] = pitch
+                    c = edge_tts.Communicate(val, voice, **kwargs)
+                    await c.save(cp)
+                    if os.path.exists(cp) and os.path.getsize(cp) > 0:
+                        files.append(cp)
+                else:
+                    sil = _silence_file(segments_dir, val)
+                    if sil and files:
+                        files.append(sil)
+
+            if not files:
+                raise Exception("no TTS chunks produced")
+            if len(files) == 1:
+                shutil.move(files[0], seg_path)
+            else:
+                cj = os.path.join(segments_dir, f"join_{i:04d}.txt")
+                with open(cj, 'w') as f:
+                    for fp in files:
+                        f.write(f"file '{os.path.abspath(fp).replace(os.sep, '/')}'\n")
+                cmd = [FFMPEG_EXE, '-y', '-f', 'concat', '-safe', '0', '-i', cj, '-c', 'copy', seg_path]
+                r = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=60)
+                if not os.path.exists(seg_path):
+                    raise Exception(f"chunk join failed: {r.stderr[-120:]}")
 
     async def gen_all():
         tasks = []
@@ -934,7 +1061,7 @@ def _tts_gtts(segments_dir, lines):
         seg_path = os.path.join(segments_dir, f"seg_{i:04d}.mp3")
         try:
             lang = gtts_voices.get(speaker, "en")
-            spoken = naturalize_text(text, i, len(lines))
+            spoken = sanitize_spoken_text(naturalize_text(text, i, len(lines))) or "Okay so,"
             tts = gTTS(text=spoken, lang=lang)
             tts.save(seg_path)
             if os.path.exists(seg_path): segment_files.append(seg_path)
@@ -949,7 +1076,7 @@ def _tts_pyttsx3(segments_dir, lines):
     for i, (speaker, text) in enumerate(lines):
         seg_path = os.path.join(segments_dir, f"seg_{i:04d}.wav")
         try:
-            engine.save_to_file(text, seg_path)
+            engine.save_to_file(sanitize_spoken_text(text) or "Okay so,", seg_path)
             engine.runAndWait()
             mp3_path = os.path.join(segments_dir, f"seg_{i:04d}.mp3")
             cmd = [FFMPEG_EXE, '-y', '-i', seg_path, '-c:a', 'libmp3lame', '-b:a', '128k', mp3_path]
@@ -969,12 +1096,14 @@ def generate_audio(script_path, output_dir):
     segments_dir = os.path.join(output_dir, "segments")
     os.makedirs(segments_dir, exist_ok=True)
     segment_files = []
+    used_edge = False
 
     try:
         print("  [Edge TTS] Generating segments...")
         segment_files = _tts_edge(segments_dir, lines)
         if segment_files: print(f"  [OK] Edge TTS: {len(segment_files)} segments")
         else: raise Exception("No segments generated")
+        used_edge = True
     except Exception as e:
         print(f"  [SKIP] Edge TTS failed: {e}")
 
@@ -997,10 +1126,17 @@ def generate_audio(script_path, output_dir):
             print(f"  [FATAL] All TTS methods failed: {e}")
             return None
 
+    # Gap-aware concat: real breathing room between lines (edge format only).
+    gap = GAP_SECONDS if used_edge else 0.0
+    gap_file = _silence_file(segments_dir, gap) if gap else None
     concat_file = os.path.join(segments_dir, "concat.txt")
     with open(concat_file, 'w') as f:
-        for seg in segment_files:
+        for idx, seg in enumerate(segment_files):
             f.write(f"file '{os.path.abspath(seg).replace(os.sep, '/')}'\n")
+            if gap_file and idx < len(segment_files) - 1:
+                f.write(f"file '{os.path.abspath(gap_file).replace(os.sep, '/')}'\n")
+
+    _write_timeline(output_dir, segment_files, gap)
 
     raw_audio = os.path.join(output_dir, "raw_audio.mp3")
     cmd = [FFMPEG_EXE, '-y', '-f', 'concat', '-safe', '0', '-i', concat_file, '-c', 'copy', raw_audio]
@@ -1040,7 +1176,9 @@ def generate_subtitles(script_path, audio_path, output_dir):
         if not line or ":" not in line: continue
         parts = line.split(":", 1)
         if len(parts) >= 2 and parts[1].strip():
-            dialogue.append(parts[1].strip())
+            txt = sanitize_spoken_text(parts[1].strip())
+            if txt:
+                dialogue.append(txt)
 
     if not dialogue: return None
 
@@ -1107,33 +1245,84 @@ def _get_background_fallback(output_dir):
         pass
     return None
 
-def create_intro_screen(output_dir, episode_title, episode_number):
-    intro_path = os.path.abspath(os.path.join(output_dir, "intro.mp4"))
+def _wrap_title(title, max_chars=36):
+    words = (title or "").split()
+    wrapped, cur = [], ""
+    for w in words:
+        if cur and len(cur) + len(w) + 1 > max_chars:
+            wrapped.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        wrapped.append(cur)
+    if len(wrapped) == 1:
+        wrapped.append("")
+    return wrapped[:2]
+
+def _build_title_card(output_dir, filename, kicker, title_lines, episode_number, duration):
+    """Verified v4 card: blurred+darkened photo bg, kicker, rule, title, ep #."""
+    out_path = os.path.abspath(os.path.join(output_dir, filename))
+    bg = _pick_camera_image("wide") or _get_background_fallback(output_dir)
+    if not bg:
+        return None
+    bg = os.path.abspath(bg)
+
+    lines = list(title_lines) + [""] * (2 - len(title_lines))
+    for i in range(2):
+        try:
+            with open(os.path.join(output_dir, f"tcard_l{i}.txt"), "w", encoding="utf-8") as f:
+                f.write(lines[i])
+        except Exception:
+            pass
+
+    font = _ensure_font_in(output_dir)
+    fp = f"fontfile={font}:" if font else ""
+
+    dt = [
+        f"drawtext={fp}text='{kicker}':fontcolor=0xff6b35:fontsize=36:x=(w-text_w)/2:y=360",
+        "drawbox=x=860:y=432:w=200:h=4:color=0xff6b35@0.9:t=fill",
+    ]
+    if lines[0]:
+        dt.append(f"drawtext={fp}textfile=tcard_l0.txt:fontcolor=white:fontsize=60:x=(w-text_w)/2:y=500")
+    if lines[1]:
+        dt.append(f"drawtext={fp}textfile=tcard_l1.txt:fontcolor=white:fontsize=60:x=(w-text_w)/2:y=585")
+    dt.append(f"drawtext={fp}text='Episode {episode_number}':fontcolor=0xaaaaaa:fontsize=30:x=(w-text_w)/2:y=940")
+    dt.append(f"fade=t=in:st=0:d=0.5,fade=t=out:st={max(0.0, duration - 0.6):.2f}:d=0.6")
+
+    bgvf = (
+        "crop=iw:ih*0.92:0:0,"
+        "scale=2112:1188:force_original_aspect_ratio=increase,crop=2112:1188,"
+        "boxblur=22:2,eq=brightness=-0.30:saturation=0.85,"
+        "zoompan=z='min(1+0.012*it,1.06)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+        "d=1:s=1920x1080:fps=30"
+    )
+    vf = bgvf + "," + ",".join(dt)
+
     cmd = [
-        FFMPEG_EXE, '-y',
-        '-f', 'lavfi', '-i', 'color=c=#1a1a2e:s=1280x720:d=4',
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.1',
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-t', '4', intro_path
+        FFMPEG_EXE, '-y', '-loop', '1', '-r', '30', '-t', str(duration), '-i', bg,
+        '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', str(duration),
+        '-vf', vf, '-r', '30',
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k', '-shortest', out_path
     ]
     try:
-        subprocess.run(cmd, capture_output=True, timeout=30, cwd=output_dir)
-    except:
-        pass
-    return intro_path if os.path.exists(intro_path) else None
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=output_dir)
+        if r.returncode != 0:
+            print(f"  [card {filename}] error: {r.stderr[-200:]}")
+    except Exception as e:
+        print(f"  [card {filename}] failed: {e}")
+    return out_path if os.path.exists(out_path) else None
+
+def create_intro_screen(output_dir, episode_title, episode_number):
+    title_lines = _wrap_title(episode_title)
+    return _build_title_card(output_dir, "intro.mp4", "THE SIMBA SHOW", title_lines, episode_number, 4)
 
 def create_outro_screen(output_dir, episode_number=None):
-    outro_path = os.path.abspath(os.path.join(output_dir, "outro.mp4"))
-    cmd = [
-        FFMPEG_EXE, '-y',
-        '-f', 'lavfi', '-i', 'color=c=#1a1a2e:s=1280x720:d=5',
-        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=0.1',
-        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-ar', '44100', '-t', '5', outro_path
-    ]
-    try:
-        subprocess.run(cmd, capture_output=True, timeout=30, cwd=output_dir)
-    except:
-        pass
-    return outro_path if os.path.exists(outro_path) else None
+    return _build_title_card(
+        output_dir, "outro.mp4", "THE SIMBA SHOW",
+        ["Thanks for watching!", "See you next episode"], episode_number, 5
+    )
 
 def get_speaker_image(speaker):
     keywords = {
@@ -1154,7 +1343,83 @@ def get_speaker_image(speaker):
 def _speaker_display_name(speaker):
     return {"Speaker 1": "Simba", "Speaker 2": "Meow", "Imti": "Imti", "Zulfi": "Zulfi"}.get(speaker, speaker)
 
+# ============================================================
+# MULTI-CAMERA SHOTS (studio images; watermark cropped in-filter)
+# ============================================================
+
+CAMERA_POOLS = {
+    "wide": ["cam_wide"],
+    "simba": ["cam_closeup_simba"],
+    "meow": ["cam_closeup_meow"],
+}
+
+def _camera_dir():
+    candidates = []
+    env_dir = os.environ.get("CAMERA_IMAGES_DIR", "")
+    if env_dir:
+        candidates.append(env_dir)
+    candidates.append(os.path.join(BASE_DIR, "camera_images"))
+    candidates.append(os.path.join(BASE_DIR, "cam_images"))
+    for d in candidates:
+        if d and os.path.isdir(d):
+            try:
+                if any(f.lower().startswith("cam_") for f in os.listdir(d)):
+                    return d
+            except Exception:
+                pass
+    return None
+
+def _pick_camera_image(shot):
+    d = _camera_dir()
+    if not d:
+        return None
+    pats = CAMERA_POOLS.get(shot, CAMERA_POOLS["wide"])
+    pool = [
+        os.path.join(d, f) for f in sorted(os.listdir(d))
+        if f.lower().startswith(tuple(pats)) and f.lower().endswith((".jpg", ".jpeg", ".png"))
+    ]
+    if not pool and shot != "wide":
+        return _pick_camera_image("wide")
+    return random.choice(pool) if pool else None
+
+def plan_shots(script_lines):
+    """wide for first/last/laugh-lines/Imti-Zulfi/every-6th-streak,
+    simba/meow closeups otherwise."""
+    shots = []
+    closeups = {"Speaker 1": "simba", "Speaker 2": "meow"}
+    last_wide = -10
+    total = len(script_lines)
+    for i, (speaker, text) in enumerate(script_lines):
+        low = text.lower()
+        is_first = i == 0
+        is_last = i == total - 1
+        is_laugh = any(w in low for w in ("haha", "lol", "rofl", "lmao"))
+        is_wide_speaker = speaker in ("Imti", "Zulfi")
+        streak = (i - last_wide) >= 6
+        if is_first or is_last or is_laugh or is_wide_speaker or streak:
+            shots.append("wide")
+            last_wide = i
+        else:
+            shots.append(closeups.get(speaker, "wide"))
+    return shots
+
 def get_segment_times(output_dir, num_lines, total_duration):
+    # Preferred: exact timeline written by generate_audio (includes gaps).
+    tl_path = os.path.join(output_dir, "timeline.json")
+    if os.path.exists(tl_path):
+        try:
+            with open(tl_path, 'r') as f:
+                tl = json.load(f)
+            starts = tl.get("starts") or []
+            if len(starts) == num_lines and starts:
+                pairs = [(float(s), float(e)) for s, e in starts]
+                cursor = pairs[-1][1]
+                if cursor > 0 and abs(cursor - total_duration) > 0.3:
+                    scale = total_duration / cursor
+                    pairs = [(s * scale, e * scale) for s, e in pairs]
+                return pairs
+        except Exception:
+            pass
     seg_dir = os.path.join(output_dir, "segments")
     segs = sorted(glob.glob(os.path.join(seg_dir, "seg_*.mp3")))
     if len(segs) >= num_lines:
@@ -1172,10 +1437,15 @@ def get_segment_times(output_dir, num_lines, total_duration):
     return [(i * step, (i + 1) * step) for i in range(num_lines)]
 
 def create_speaker_video(audio_path, output_dir, script_lines, episode_title, episode_number):
-    print("  Building per-speaker video segments...")
+    print("  Building multi-camera video segments...")
     if not script_lines: return None
     total_duration = get_audio_duration(audio_path)
     times = get_segment_times(output_dir, len(script_lines), total_duration)
+    shots = plan_shots(script_lines)
+    cam_dir = _camera_dir()
+    if cam_dir:
+        print(f"  Camera dir: {os.path.basename(cam_dir)} "
+              f"({shots.count('wide')} wide, {len(shots) - shots.count('wide')} closeups)")
 
     clips = []
     seg_out = os.path.join(output_dir, "speaker_clips")
@@ -1183,33 +1453,43 @@ def create_speaker_video(audio_path, output_dir, script_lines, episode_title, ep
     for i, (speaker, text) in enumerate(script_lines):
         start, end = times[i]
         clip_dur = max(0.5, end - start)
-        img = get_speaker_image(speaker)
-        if not img: img = _get_background_fallback(output_dir)
+        cam_img = _pick_camera_image(shots[i]) if cam_dir else None
+        img = cam_img or get_speaker_image(speaker) or _get_background_fallback(output_dir)
         if not img: return None
         img = os.path.abspath(img)
         clip_path = os.path.join(seg_out, f"clip_{i:04d}.mp4")
-        # Blur the image and overlay a sharp centered copy so any AI-generated
-        # fake text/URLs baked into the background become unreadable, while the
-        # subject (cat) stays crisp.
-        vf = (
-            "split=2[a][b];"
-            "[a]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,boxblur=12[bg];"
-            "[b]scale=900:-1[fg];"
-            "[bg][fg]overlay=(W-w)/2:(H-h)/2"
-        )
+
+        if cam_img:
+            # Watermark cropped (bottom 8%), cover-fit to 1080p, slow it-based
+            # push-in (0 -> +7% across the clip).
+            rate = 0.07 / clip_dur
+            vf = (
+                "crop=iw:ih*0.92:0:0,"
+                "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,"
+                f"zoompan=z='min(1+{rate:.5f}*it,1.07)':x='iw/2-(iw/zoom/2)':"
+                "y='ih/2-(ih/zoom/2)':d=1:s=1920x1080:fps=30"
+            )
+        else:
+            # Legacy fallback: blurred bg + sharp centered copy hides baked text.
+            vf = (
+                "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,split=2[a][b];"
+                "[a]boxblur=12[bg];"
+                "[b]scale=1350:-1[fg];"
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30"
+            )
         cmd = [
-            FFMPEG_EXE, '-y', '-loop', '1', '-i', img,
-            '-ss', str(start), '-t', str(clip_dur), '-i', audio_path,
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
-            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-pix_fmt', 'yuv420p',
-            '-vf', vf, '-shortest', clip_path
+            FFMPEG_EXE, '-y', '-loop', '1', '-r', '30', '-t', f"{clip_dur:.3f}", '-i', img,
+            '-ss', f"{start:.3f}", '-t', f"{clip_dur:.3f}", '-i', audio_path,
+            '-vf', vf, '-r', '30',
+            '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-shortest', clip_path
         ]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=output_dir)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=180, cwd=output_dir)
             if r.returncode != 0:
-                print(f"  [speaker clip {i}] error: {r.stderr[-150:]}")
+                print(f"  [clip {i}] error: {r.stderr[-150:]}")
         except Exception as e:
-            print(f"  [speaker clip {i}] failed: {e}")
+            print(f"  [clip {i}] failed: {e}")
         if os.path.exists(clip_path):
             clips.append(clip_path)
 
@@ -1233,35 +1513,22 @@ def create_main_video(audio_path, bg_image, output_dir, episode_title, episode_n
     audio_path = os.path.abspath(audio_path)
     bg_image = os.path.abspath(bg_image)
     video_path = os.path.join(output_dir, "main_video.mp4")
-    vf = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"
+    vf = (
+        "crop=iw:ih*0.92:0:0,"
+        "scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,fps=30"
+    )
     cmd = [
-        FFMPEG_EXE, '-y', '-loop', '1', '-i', bg_image, '-i', audio_path,
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
+        FFMPEG_EXE, '-y', '-loop', '1', '-r', '30', '-i', bg_image, '-i', audio_path,
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '19',
         '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-pix_fmt', 'yuv420p',
-        '-vf', vf, '-shortest', video_path
+        '-vf', vf, '-r', '30', '-shortest', video_path
     ]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=output_dir)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=output_dir)
         if result.returncode != 0:
             print(f"  FFmpeg error: {result.stderr[:300]}")
     except Exception as e:
         print(f"  FFmpeg failed: {e}")
-
-    if not os.path.exists(video_path):
-        print("  Retrying without text overlays...")
-        vf_no_text = "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720"
-        cmd2 = [
-            FFMPEG_EXE, '-y', '-loop', '1', '-i', bg_image, '-i', audio_path,
-            '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '28',
-            '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-pix_fmt', 'yuv420p',
-            '-vf', vf_no_text, '-shortest', video_path
-        ]
-        try:
-            result2 = subprocess.run(cmd2, capture_output=True, text=True, timeout=300, cwd=output_dir)
-            if result2.returncode != 0:
-                print(f"  FFmpeg fallback error: {result2.stderr[:200]}")
-        except Exception as e:
-            print(f"  FFmpeg fallback failed: {e}")
 
     return video_path if os.path.exists(video_path) else None
 
@@ -1296,8 +1563,8 @@ def add_subtitles(video_path, subtitle_path, output_dir):
         shutil.copy2(subtitle_path, srt_copy)
     cmd = [
         FFMPEG_EXE, '-y', '-i', video_path,
-        '-vf', f"subtitles=subtitles.srt:force_style='FontSize=20,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2,Shadow=1'",
-        '-c:v', 'libx264', '-crf', '23', '-c:a', 'copy', final_path
+        '-vf', f"subtitles=subtitles.srt:force_style='FontSize=30,PrimaryColour=&Hffffff,OutlineColour=&H000000,Outline=2,Shadow=1,MarginV=40'",
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', '19', '-c:a', 'copy', final_path
     ]
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=output_dir)
@@ -1309,7 +1576,9 @@ def add_subtitles(video_path, subtitle_path, output_dir):
 
 def create_video(audio_path, subtitle_path, output_dir, episode_title, episode_number, script_lines=None):
     print("[3/5] Creating video with all features...")
-    bg = _get_background_fallback(output_dir)
+    # Prefer local camera images (no rate-limited downloads); only fetch a
+    # generated background when they are unavailable.
+    bg = _pick_camera_image("wide") or _get_background_fallback(output_dir)
     if not bg:
         print("  ERROR: No background images available")
         return None
@@ -1327,6 +1596,9 @@ def create_video(audio_path, subtitle_path, output_dir, episode_title, episode_n
         return None
 
     video_with_music = add_background_music(main_video, audio_path, output_dir)
+    # Burn subtitles BEFORE the intro/outro concat: SRT times are audio-based,
+    # and the intro (4s) is prepended afterwards.
+    video_with_subs = add_subtitles(video_with_music, subtitle_path, output_dir)
     intro = create_intro_screen(output_dir, episode_title, episode_number)
     outro = create_outro_screen(output_dir, episode_number)
 
@@ -1335,7 +1607,7 @@ def create_video(audio_path, subtitle_path, output_dir, episode_title, episode_n
     with open(concat_list, 'w') as f:
         if intro:
             f.write(f"file '{os.path.abspath(intro).replace(os.sep, '/')}'\n")
-        f.write(f"file '{os.path.abspath(video_with_music).replace(os.sep, '/')}'\n")
+        f.write(f"file '{os.path.abspath(video_with_subs).replace(os.sep, '/')}'\n")
         if outro:
             f.write(f"file '{os.path.abspath(outro).replace(os.sep, '/')}'\n")
 
@@ -1357,28 +1629,57 @@ def create_thumbnail(output_dir, episode_title, episode_number):
     print("[4/5] Creating thumbnail...")
     thumbnail = os.path.abspath(os.path.join(output_dir, "thumbnail.png"))
 
-    backgrounds = get_all_backgrounds()
-    if not backgrounds:
+    bg = _pick_camera_image("wide")
+    if not bg:
+        backgrounds = get_all_backgrounds()
+        bg = random.choice(backgrounds) if backgrounds else None
+    if not bg:
         cmd = [
             FFMPEG_EXE, '-y', '-f', 'lavfi',
-            '-i', 'color=c=#1a1a2e:s=720x540:d=1',
+            '-i', 'color=c=#1a1a2e:s=1280x720:d=1',
             '-frames:v', '1', thumbnail
         ]
         try:
             subprocess.run(cmd, capture_output=True, timeout=15, cwd=output_dir)
-        except:
+        except Exception:
             pass
         return thumbnail if os.path.exists(thumbnail) else None
 
-    bg = random.choice(backgrounds)
-    title_file = os.path.join(output_dir, "thumb_title.txt")
+    bg = os.path.abspath(bg)
+    lines = _wrap_title(episode_title, max_chars=28)
+    for i in range(2):
+        try:
+            with open(os.path.join(output_dir, f"thumb_l{i}.txt"), "w", encoding="utf-8") as f:
+                f.write(lines[i])
+        except Exception:
+            pass
+    font = _ensure_font_in(output_dir)
+    fp = f"fontfile={font}:" if font else ""
+
+    dt = []
+    if lines[0]:
+        dt.append(f"drawtext={fp}textfile=thumb_l0.txt:fontcolor=white:fontsize=48:"
+                  "x=(w-text_w)/2:y=540:box=1:boxcolor=black@0.45:boxborderw=12")
+    if lines[1]:
+        dt.append(f"drawtext={fp}textfile=thumb_l1.txt:fontcolor=white:fontsize=48:"
+                  "x=(w-text_w)/2:y=620:box=1:boxcolor=black@0.45:boxborderw=12")
+    vf = (
+        "crop=iw:ih*0.92:0:0,"
+        "scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,"
+        "eq=brightness=-0.12"
+    )
+    if dt:
+        vf += "," + ",".join(dt)
+    cmd = [FFMPEG_EXE, '-y', '-i', bg, '-frames:v', '1', '-vf', vf, thumbnail]
     try:
-        with open(title_file, 'w', encoding='utf-8') as f:
-            f.write(episode_title[:40])
-    except:
+        subprocess.run(cmd, capture_output=True, timeout=60, cwd=output_dir)
+    except Exception:
         pass
-    if os.path.exists(bg):
-        shutil.copy2(bg, thumbnail)
+    if not os.path.exists(thumbnail):
+        try:
+            shutil.copy2(bg, thumbnail)
+        except Exception:
+            pass
     return thumbnail if os.path.exists(thumbnail) else None
 
 # ============================================================
