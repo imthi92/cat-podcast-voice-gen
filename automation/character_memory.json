@@ -1,5 +1,5 @@
 {
-  "episodes_done": 15,
+  "episodes_done": 16,
   "running_jokes": [
     "The cats still bring up: 'Meow i need to tell you something. i have a crush' from a few episodes ago",
     "The cats still bring up: 'Welcome back. today's episode is about something very close ' from a few episodes ago",
@@ -8,7 +8,6 @@
     "The cats still bring up: 'The hospital's water cooler became a turf war between departments' from a few episodes ago"
   ],
   "past_topics": [
-    "Welcome back. today's episode is about something very close ",
     "Meow. i have an announcement. a big announcement. a life cha",
     "Meow. i have something to show you. something incredible. so",
     "Today's episode is about office politics. department rivalry",
@@ -17,7 +16,8 @@
     "The patient complained that the hospital food tastes like the office food",
     "Patient complained that the hospital food tastes like the of",
     "The finance cat's emergency budget patch saved the day but made enemies",
-    "The hospital's water cooler became a turf war between departments"
+    "The hospital's water cooler became a turf war between departments",
+    "The IT cat Imti's emergency patch at 3 AM shut down the lab equipment"
   ],
   "relationships": {
     "Simba_Meow": "Friendly rivals, Meow always corrects Simba's stories",
