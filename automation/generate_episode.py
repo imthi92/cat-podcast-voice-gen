@@ -1348,7 +1348,8 @@ def _speaker_display_name(speaker):
 # ============================================================
 
 CAMERA_POOLS = {
-    "wide": ["cam_wide"],
+    # Two-cat podcast-desk duo shot preferred; legacy wides are fallback.
+    "wide": ["cam_wide_duo_", "cam_wide"],
     "simba": ["cam_closeup_simba"],
     "meow": ["cam_closeup_meow"],
 }
@@ -1374,33 +1375,31 @@ def _pick_camera_image(shot):
     if not d:
         return None
     pats = CAMERA_POOLS.get(shot, CAMERA_POOLS["wide"])
-    pool = [
-        os.path.join(d, f) for f in sorted(os.listdir(d))
-        if f.lower().startswith(tuple(pats)) and f.lower().endswith((".jpg", ".jpeg", ".png"))
-    ]
-    if not pool and shot != "wide":
+    files = [f for f in sorted(os.listdir(d))
+             if f.lower().endswith((".jpg", ".jpeg", ".png"))]
+    # Try patterns in order so preferred images (duo wide) win over fallbacks.
+    for pat in pats:
+        pool = [os.path.join(d, f) for f in files if f.lower().startswith(pat)]
+        if pool:
+            return random.choice(pool)
+    if shot != "wide":
         return _pick_camera_image("wide")
-    return random.choice(pool) if pool else None
+    return None
 
 def plan_shots(script_lines):
-    """wide for first/last/laugh-lines/Imti-Zulfi/every-6th-streak,
-    simba/meow closeups otherwise."""
+    """Podcast cutting style: two-cat wide desk shot for first/last lines and
+    non-cat speakers (Imti/Zulfi/unknown); closeup of whoever is talking
+    (Speaker 1 -> simba, Speaker 2 -> meow) for every cat line in between."""
     shots = []
     closeups = {"Speaker 1": "simba", "Speaker 2": "meow"}
-    last_wide = -10
     total = len(script_lines)
     for i, (speaker, text) in enumerate(script_lines):
-        low = text.lower()
         is_first = i == 0
         is_last = i == total - 1
-        is_laugh = any(w in low for w in ("haha", "lol", "rofl", "lmao"))
-        is_wide_speaker = speaker in ("Imti", "Zulfi")
-        streak = (i - last_wide) >= 6
-        if is_first or is_last or is_laugh or is_wide_speaker or streak:
+        if is_first or is_last or speaker not in closeups:
             shots.append("wide")
-            last_wide = i
         else:
-            shots.append(closeups.get(speaker, "wide"))
+            shots.append(closeups[speaker])
     return shots
 
 def get_segment_times(output_dir, num_lines, total_duration):
