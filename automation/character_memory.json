@@ -1,5 +1,5 @@
 {
-  "episodes_done": 17,
+  "episodes_done": 18,
   "running_jokes": [
     "The cats still bring up: 'Meow i need to tell you something. i have a crush' from a few episodes ago",
     "The cats still bring up: 'Welcome back. today's episode is about something very close ' from a few episodes ago",
@@ -8,7 +8,6 @@
     "The cats still bring up: 'The hospital's water cooler became a turf war between departments' from a few episodes ago"
   ],
   "past_topics": [
-    "Meow. i have something to show you. something incredible. so",
     "Today's episode is about office politics. department rivalry",
     "Update on princess. the crush. the love of my life. the cat ",
     "The mysterious usb drive",
@@ -17,7 +16,8 @@
     "The finance cat's emergency budget patch saved the day but made enemies",
     "The hospital's water cooler became a turf war between departments",
     "The IT cat Imti's emergency patch at 3 AM shut down the lab equipment",
-    "The hospital's lunch theft ring is finally being investigated"
+    "The hospital's lunch theft ring is finally being investigated",
+    "The nurse station's coffee machine is out of order again"
   ],
   "relationships": {
     "Simba_Meow": "Friendly rivals, Meow always corrects Simba's stories",

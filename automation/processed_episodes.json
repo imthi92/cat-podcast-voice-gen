@@ -501,6 +501,29 @@
         ],
         "timestamp": "20261219_172753"
       }
+    },
+    {
+      "script_path": "/home/runner/work/cat-podcast-voice-gen/cat-podcast-voice-gen/scripts/episode_ai_20261221_194020.txt",
+      "timestamp": "2026-12-21T19:43:09.897428",
+      "metadata": {
+        "script": "/home/runner/work/cat-podcast-voice-gen/cat-podcast-voice-gen/scripts/episode_ai_20261221_194020.txt",
+        "title": "The nurse station's coffee machine is out of order again",
+        "topic": "The nurse station's coffee machine is out of order again",
+        "episode_number": 20,
+        "audio": "/home/runner/work/cat-podcast-voice-gen/cat-podcast-voice-gen/automation/output/episode_20261221_194020/audio_with_sfx.mp3",
+        "video": "/home/runner/work/cat-podcast-voice-gen/cat-podcast-voice-gen/automation/output/episode_20261221_194020/concat_video.mp4",
+        "thumbnail": "/home/runner/work/cat-podcast-voice-gen/cat-podcast-voice-gen/automation/output/episode_20261221_194020/thumbnail.png",
+        "upload": {
+          "video_id": "spIxnslTLpE",
+          "url": "https://youtube.com/watch?v=spIxnslTLpE"
+        },
+        "speakers": [
+          "Imti",
+          "Speaker 2",
+          "Speaker 1"
+        ],
+        "timestamp": "20261221_194020"
+      }
     }
   ]
 }
